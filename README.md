@@ -4,8 +4,7 @@
 
 > **Architectural Boundary:**
 > 1. **Compressed, NOT Quantized:** `fold-unfold` is **not** a lossy quantization codec (`NF4`, `GPTQ`, or `4+4` Gaussian codebooks). It decomposes IEEE **BF16 (`1+8+7`)** and **FP32 (`1+8+23`)** weights into a directly navigable `4-bit` GPU fold plus progressive bitplane plugs in system RAM that reconstruct **`0-ULP` bit-exact IEEE BF16** (`~12.1 bits/weight`, `< 1.0x` lossless compression) and **`0-ULP` bit-exact IEEE FP32** (`~28.1 bits/weight`, `< 1.0x` lossless compression) before nonlinear deadlines (`RMSNorm`, `softmax`, `SwiGLU`).
-> 2. **Standalone Project 6 Engine:** Completely decoupled from `Jadon-Fox/research-ledger` (`0` `SSRLDB`/`HANID` bricks or documentary custody sidecars), enforcing **Mojo 1.0 + CUDA (`sm_86` & `sm_75`) + C11/C++20** (`0` Python on runtime/eval paths).
-> 3. **Supersedes `Jadon-Fox/glint`:** Replaces the legacy `Jadon-Fox/glint` repository cleanly without lossy `GLINT_CELLS` lattice baggage.
+> 2. **Standalone Clean-Room Engine (Separate from `glint` & `research-ledger`):** `Jadon-Fox/fold-unfold` operates as an independent repository (`0` `SSRLDB`/`HANID` bricks or documentary custody sidecars), leaving `Jadon-Fox/glint` intact and undisturbed for `Jadon-Fox/research-ledger`, while enforcing **Mojo 1.0 + CUDA (`sm_86` & `sm_75`) + C11/C++20** (`0` Python on runtime/eval paths).
 
 ---
 
