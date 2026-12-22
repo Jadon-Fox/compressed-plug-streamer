@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  isolation-and-cpu-exactness:
+    name: Isolation Firewall + Exhaustive 0-ULP BF16/FP32 CPU & ASan/UBSan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run Day-One Project Isolation Firewall
+        run: node scripts/check-project-isolation.mjs
+      - name: Build & verify C11 headers, VNNI guard, exhaustive 65536-pattern BF16 + FP32 0-ULP, UBSan & ASan
+        run: make cpu check-vnni test-cpu
+
+  cuda-sm75-sm86-and-ptxas:
+    name: CUDA sm_75 & sm_86 Build + <=38 Reg / 0-Spill Gate + CLI Self-Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CUDA Toolkit
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends nvidia-cuda-toolkit
+      - name: Compile sm_86 & sm_75 kernels and enforce <= 38 registers & 0 bytes spill
+        run: make cuda-sm86 cuda-sm75 check-ptxas
+      - name: Run CLI self-test & fail-closed negative controls (exit 3 & exit 4)
+        run: |
+          mkdir -p .test_scratch
+          ./build/fold_unfold_cli --self-test --out-json .test_scratch/ci_selftest_receipt.json
+          cat .test_scratch/ci_selftest_receipt.json
+          make test-negatives
+          rm -rf .test_scratch

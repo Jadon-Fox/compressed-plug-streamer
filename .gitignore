@@ -1,0 +1,8 @@
+build/
+*.o
+*.a
+*.so
+.test_scratch/
+__pycache__/
+*.pyc
+.DS_Store
