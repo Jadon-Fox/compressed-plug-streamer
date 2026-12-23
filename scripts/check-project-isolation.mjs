@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// Day-One Project Isolation & Architectural Purity Firewall for Jadon-Fox/fold-unfold (Project 6).
+// Day-One Project Isolation & Architectural Purity Firewall for Jadon-Fox/compressed-plug-streamer (Project 6).
 // Enforces:
-//   1. Zero Python (.py) files on runtime/eval/test paths (Rule 05).
+//   1. Zero Python (.py) files anywhere in repository (Rule 04 & Rule 05).
 //   2. Zero system-temp paths across code, scripts, and CI workflows.
-//   3. Zero research-ledger / SSRLDB / HANID / GLNTPR01 cross-project coupling.
-//   4. Zero lossy quantization codebook tables (GLINT_CELLS / NF4_CODEBOOK / Gaussian Location INside Tile).
-//   5. Zero inner wall-clock calls (clock_gettime / steady_clock / system_clock / gettimeofday) in runtime code.
+//   3. Zero cross-project coupling (research-ledger, SSRLDB, HANID, GLNTPR01, BVec, MERCS, MoE exocortex).
+//   4. Zero legacy/rejected names (fold-unfold, FUPIN01, p7_ mislabels) or lossy codebooks (GLINT_CELLS, NF8_CELLS).
+//   5. Zero inner wall-clock calls (clock_gettime, steady_clock, system_clock, gettimeofday) in runtime code.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,16 +24,23 @@ const CROSS_PROJECT_TOKS = [
   'HNIDPR' + '01',
   'hanid_prior_' + 'v1',
   'binary-hanid-' + 'prior',
+  'beyond' + 'vectors',
+  'BVECV' + '001',
+  'Qwen3\\.5-35B-' + 'A3B',
 ];
 const FORBIDDEN_CROSS_PROJECT_RE = new RegExp(`(?:${CROSS_PROJECT_TOKS.join('|')})`, 'i');
 
-const QUANT_CONTAMINATION_TOKS = [
+const LEGACY_OR_QUANT_TOKS = [
   'GLINT_' + 'CELLS',
   'NF8_' + 'CELLS',
   'Gaussian Location ' + 'INside Tile',
   'glint_' + 'codec',
+  'fold-' + 'unfold',
+  'fold_' + 'unfold',
+  'FUPIN' + '01',
+  '\\bp7_' + '[a-z0-9_]+',
 ];
-const FORBIDDEN_QUANT_RE = new RegExp(`(?:${QUANT_CONTAMINATION_TOKS.join('|')})`);
+const FORBIDDEN_LEGACY_RE = new RegExp(`(?:${LEGACY_OR_QUANT_TOKS.join('|')})`, 'i');
 
 const WALL_CLOCK_TOKS = [
   'clock_' + 'gettime',
@@ -75,36 +82,26 @@ for (const abs of files) {
     rel === '.github/workflows/project-routing.yml' ||
     rel === '.github/workflows/comment-project-check.yml';
 
-  const isCodeOrCi =
-    rel.startsWith('include/') ||
-    rel.startsWith('src/') ||
-    rel.startsWith('cuda/') ||
-    rel.startsWith('mojo/') ||
-    rel.startsWith('tools/') ||
-    rel.startsWith('tests/') ||
-    rel.startsWith('scripts/') ||
-    (rel.startsWith('.github/workflows/') && !isOrgKeeperWorkflow) ||
-    rel === 'Makefile';
-
+  const isAuditedSurface = !isOrgKeeperWorkflow;
   const text = fs.readFileSync(abs, 'utf8');
   const lines = text.split('\n');
 
   lines.forEach((line, idx) => {
     const ln = idx + 1;
-    if (isCodeOrCi && SYS_TMP_RE.test(line)) {
+    if (isAuditedSurface && SYS_TMP_RE.test(line)) {
       violations.push(`${rel}:${ln}: forbidden system-temp path -> ${line.trim()}`);
     }
-    if (isCodeOrCi && FORBIDDEN_CROSS_PROJECT_RE.test(line)) {
-      violations.push(`${rel}:${ln}: forbidden research-ledger/HANID/SSRLDB coupling -> ${line.trim()}`);
+    if (isAuditedSurface && FORBIDDEN_CROSS_PROJECT_RE.test(line)) {
+      violations.push(`${rel}:${ln}: forbidden cross-project coupling -> ${line.trim()}`);
     }
-    if (isCodeOrCi && FORBIDDEN_QUANT_RE.test(line)) {
-      violations.push(`${rel}:${ln}: forbidden legacy quantization codebook symbol -> ${line.trim()}`);
+    if (isAuditedSurface && FORBIDDEN_LEGACY_RE.test(line)) {
+      violations.push(`${rel}:${ln}: forbidden legacy name, p7_ mislabel, or lossy codebook -> ${line.trim()}`);
     }
     const isHotRuntime =
       rel.startsWith('include/') ||
       rel.startsWith('src/') ||
       rel.startsWith('cuda/') ||
-      rel.startsWith('mojo/fold_unfold/');
+      rel.startsWith('mojo/cps/');
     if (isHotRuntime && FORBIDDEN_WALL_CLOCK_RE.test(line)) {
       violations.push(`${rel}:${ln}: forbidden wall-clock timer in runtime/kernel path -> ${line.trim()}`);
     }
@@ -112,7 +109,7 @@ for (const abs of files) {
 }
 
 if (violations.length > 0) {
-  console.error(`FOLD-UNFOLD ISOLATION FIREWALL FAILED (${violations.length} violation(s)):`);
+  console.error(`COMPRESSED-PLUG-STREAMER ISOLATION FIREWALL FAILED (${violations.length} violation(s)):`);
   for (const v of violations) {
     console.error(`  - ${v}`);
   }
@@ -122,11 +119,11 @@ if (violations.length > 0) {
 console.log(
   JSON.stringify({
     ok: true,
-    project: 'Project 6 — Fold-Unfold',
+    project: 'Project 6 — Compressed Plug Streamer',
     zeroPython: true,
     zeroSystemTemp: true,
-    zeroResearchLedgerCoupling: true,
-    zeroLossyCodebooks: true,
+    zeroCrossProjectCoupling: true,
+    zeroLegacyNamesOrLossyCodebooks: true,
     zeroRuntimeWallClocks: true,
     filesAudited: files.length,
   }),

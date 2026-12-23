@@ -1,55 +1,30 @@
-# Fold-Unfold (`Jadon-Fox/fold-unfold`)
+# Compressed Plug Streamer (`CPSPIN01` / `CPSMDL01`)
 
-**Project 6 — Reversible Bitplane Model Compression to Full `0-ULP` BF16 / FP32 Fidelity via Progressive Plugs, Two-Boundary RAM-to-VRAM Streaming Topology, and Model-Internal Pointer Prefetching.**
+**GitHub Project 6** — Standalone reversible IEEE `BF16` / `FP32` bitplane model-compression, Two-Boundary `3-Zone` RAM-to-VRAM plug-streaming, and model-internal activation-pointer prefetch runtime in **Mojo 1.0 (`max.gpu`)**, **CUDA (`sm_86` & `sm_75`)**, and **C11 / C++20** (zero Python).
 
-> **Architectural Boundary:**
-> 1. **Compressed, NOT Quantized:** `fold-unfold` is **not** a lossy quantization codec (`NF4`, `GPTQ`, or `4+4` Gaussian codebooks). It decomposes IEEE **BF16 (`1+8+7`)** and **FP32 (`1+8+23`)** weights into a directly navigable `4-bit` GPU fold plus progressive bitplane plugs in system RAM that reconstruct **`0-ULP` bit-exact IEEE BF16** (`~12.1 bits/weight`, `< 1.0x` lossless compression) and **`0-ULP` bit-exact IEEE FP32** (`~28.1 bits/weight`, `< 1.0x` lossless compression) before nonlinear deadlines (`RMSNorm`, `softmax`, `SwiGLU`).
-> 2. **Standalone Clean-Room Engine (Separate from `glint` & `research-ledger`):** `Jadon-Fox/fold-unfold` operates as an independent repository (`0` `SSRLDB`/`HANID` bricks or documentary custody sidecars), leaving `Jadon-Fox/glint` intact and undisturbed for `Jadon-Fox/research-ledger`, while enforcing **Mojo 1.0 + CUDA (`sm_86` & `sm_75`) + C11/C++20** (`0` Python on runtime/eval paths).
+## Core Capabilities
 
----
+- **`0-ULP` Reversible Bitplane Compression (`CPSPIN01`):** Compresses dense `BF16` (`1+8+7`) and `FP32` (`1+8+23`) weights into an octave-anchored `4-bit` navigable base + progressive `hi4` + `3-bit` packed `lo3` + sparse exact IEEE patches + optional `fp32_tail16` + lossless PackBits `IBP-RLE`. Reconstructs **`0-ULP` bitwise-exact `BF16`** across all `65,536` 16-bit patterns (`~11.1–12.0 bits/weight`) and **`0-ULP` bitwise-exact `FP32`** (`~27.3–28.9 bits/weight`) with `20/20` partial-channel monotone decay. Pre-quantized `NF4`/`bitsandbytes` inputs fail closed (`exit 5`).
+- **Two-Boundary `3-Zone` RAM-to-VRAM Streaming (`VRAM <= B`):**
+  - `Regime 1` (resident `4-bit` base + streamed DDR4 plugs), `Regime 2` (full massive split rolling base + plugs from pinned host DDR4), and `Regime 3` (`3-Zone` Hybrid: **Zone 1A** permanent in-place VRAM heavy-hitter columns & early/attention bases, **Zone 1B** `WAYS=16` 2-bit SRRIP `CacheArena` + conflict-free `SpillArena` with `pin_conflicts == 0`, **Zone 2** canonical KV + isolated disposable preview KV [`exit 4` on tamper] + chunked `lm_head`, and **Zone 3** `0-SM` async Copy-Engine rolling MLP ring).
+- **Model-Internal Activation Pointers & Offline Adjoint Costates:** GPU `RMSNorm`/`SwiGLU` preview pointer kernels, `W=8` 8-plane cross-token recency bitset, set-difference miss-delta reconciler, offline exact backward-pass terminal logit-margin costate calibrator (`0 < s_floor <= s <= s_cap < 1`; bang-bang `0.0`/`1.0` rejected with `exit 3`), middle-waist shadow-price $\lambda_t$ trim, multi-shard SafeTensors Transformer runtime, and Two-Leg Teacher LTT verifier.
+- **Hardware-Clock Causal Bit Telemetry (`Schema M4`):** `64 B` `CpsCausalBitLedgerRecord64` (`schema-m4-causal-bit-ledger-64b/1`) metered via GPU PTX `%clock64` and x86 Ring-3 `RDPMC` / `RDTSCP` (`0` inner wall-clocks).
 
-## Five Canonical Mechanisms
+## Repository Layout
 
-### 1. Octave-Anchored Reversible Bitplane Fold + Plug Compression (`include/fold_unfold_format.h`, `src/fold_unfold_codec.cpp`)
-- **Column-Major `[K, N_pad]` `32 B`-Sector-Aligned Slabs (`FUPIN01`):** Every input channel `k` starts on an exact `32 B` GDDR6 sector boundary (`N_pad = (N + 63) & ~63`), making host-to-VRAM active-channel DMA a single contiguous span per plane while GPU warps coalesce `>= 16 B/warp` across `32` consecutive output rows.
-- **Four Pointwise-Monotone Progressive Compute Tiers ($W = F_{\text{T0}} + \Delta_{\text{T1}} + \Delta_{\text{T2}} + \Delta_{\text{T3}}$):**
-  - **`FU_TIER0_FOLD_4B` (`0.5 B/w`):** Directly navigable IEEE float (`sign + 7 hot octaves` anchored at `e_max[k]`, inline `±0.0f`, `0` float `absmax` lookup tables).
-  - **`FU_TIER1_PROG_8B` (`1.0 B/w`):** `fold4 + plug_hi4` (`21`-octave IEEE exponent range + top `4` mantissa bits).
-  - **`FU_TIER2_EXACT_BF16` (`~1.51 B/w`, further compressed via lossless IBP byte-plane RLE):** `fold4 + plug_hi4 + plug_lo4 + FuOutlierPatch8` $\to$ **`0-ULP` bit-exact IEEE BF16 across all `65,536` 16-bit patterns** (including `±0.0f`, subnormals, `±Inf`, and `NaN` payloads).
-  - **`FU_TIER3_EXACT_FP32` (`~3.51 B/w`):** `Tier 2 + plug_fp32_tail16` $\to$ **`0-ULP` bit-exact IEEE FP32 across all $2^{32}$ 32-bit patterns**.
+- `include/` — C11/C++20/CUDA headers (`cps_causal_ledger.h`, `cps_format.h`, `cps_topology.h`, `cps_pointers.h`, `cps_transformer.h`)
+- `src/` — `0-ULP` bitplane + `IBP-RLE` codec (`cps_codec.cpp`) and zero-Python multi-shard SafeTensors parser/converter (`cps_safetensors.cpp`)
+- `cuda/` — `sm_86` & `sm_75` (`<= 38` regs, `0` spills) inflate GEMV, `3-Zone` SRRIP/Spill streamer, GPU pointer kernels, and multi-layer Transformer runtime
+- `mojo/` — Mojo 1.0 `cps` package (`causal_ledger.mojo`, `bitplane.mojo`, `safetensors.mojo`, `topology_and_pointers.mojo`, `gpu_kernels.mojo`) and `test_cps_mojo.mojo`
+- `tools/cps_cli.cpp` — End-to-end CLI (`--self-test`, `--convert-safetensors`, `--calibrate-costates`, `--inject-bang-bang`, `--inject-stale-cache`, `--inject-nf4-requant`)
+- `tests/` — Exhaustive CPU (`test_cps_cpu.cpp`, ASan/UBSan) and live GPU (`test_cps_gpu.cu`) test suites
+- `scripts/check-project-isolation.mjs` — Fail-closed zero-Python, zero-system-temp, zero-cross-project, and zero-wall-clock isolation firewall
 
-### 2. Two-Boundary RAM-to-VRAM Streaming Topology (`include/fold_unfold_topology.h`, `cuda/streaming_topology.cu`)
-- **Boundary 1 (`Pinned Host DDR4 -> Bounded Moving GPU VRAM <= B`):**
-  - **Regime 1 (`FU_REGIME1_RESIDENT_FOLD`):** Navigable `4-bit` fold resides in GPU VRAM while progressive bitplane plugs stream from pinned system RAM.
-  - **Regime 2 (`FU_REGIME2_MASSIVE_ROLLING_ALL`):** For models whose `4-bit` fold exceeds GPU VRAM (`14B–70B+` on `8 GB sm_75` / `12 GB sm_86` + `128 GB` DDR4), both fold slabs and plugs live in pinned host RAM and stream through a double-buffered rolling fold ring + plug pool under a hard `VRAM <= B` allocator lock.
-  - **3-Zone `WAYS=16` `CacheArena` + Conflict-Free `spill_arena`:** Eliminates set-associative pin collisions (`pin_conflicts == 0`) and drives `0-SM` Copy-Engine `cudaMemcpyAsync` synchronized via GPU `cudaEventDisableTiming` (`mid_token_host_syncs == 0`).
-- **Boundary 2 (`GPU VRAM -> Warp Registers / Shared Memory`):** Coalesced H-TILE progressive inflation (`cuda/htile_unfold_inflate.cu`) compiled for both Ampere `sm_86` and Turing `sm_75` (`<= 38` registers, `0` bytes spill).
-
-### 3. Model-Internal Pointer Prefetching (`include/fold_unfold_pointers.h`, `cuda/model_pointer_prefetch.cu`)
-- **Birddog Intra-Layer & Cross-Layer Fold Pointing:** Folded outputs pass through fast GPU preview `RMSNorm` (`norm(x + o_fold) -> gate_up`, `norm(x + down_fold) -> L+1 qkv`) and `SwiGLU` (`silu(gate_fold) * up_fold -> down`) to emit RAM-to-VRAM channel pointers before exact compute arrives, followed by `fu_reconcile_birddog_miss_delta` set-difference gather so zero required channels are dropped.
-- **Graduated Lookahead Cone & Isolated Disposable Preview KV:** Multi-step fold lookahead writes strictly to disposable `d_preview_k/v` buffers (verified against canonical KV FNV-1a64 integrity lock; tamper exits fail-closed with code `4`), backed by the `W=8` 8-plane cross-token recency bitset.
-- **G-FOLD Continuous Interior Costate Weighting:** Offline BF16/FP32 adjoint sensitivities $g_{l,c} > 0$ weight live activation pointers across interior shares $0 < s_{\text{floor}} \le s_{l,c} \le s_{\text{cap}} < 1$ (`0` hot-loop solvers; binary `0.0` / `1.0` bang-bang cliffs fail closed with exit code `3`).
-
-### 4. Persistent FP32 Accumulators, Immediate Plug Eviction & `RI-004` Column Invariance
-- Partial activations accumulate deterministically in canonical `k = 0..K-1` order ($A_{k+1} = A_k + X_k(F_k + \Delta_k)$) so streamed cache/spill execution matches dense BF16 and dense FP32 GEMV at **`0.0` ULP (`CACHE_BIT_EXACT`)**, while transient plug pins release immediately before nonlinear deadlines.
-
-### 5. Standalone `Schema M4` Hardware Causal-Bit Telemetry & Mojo 1.0 `max.gpu` Twins
-- Native `64 B` `FuCausalBitLedgerRecord64` (`include/fold_unfold_causal_ledger.h`, `mojo/fold_unfold/causal_ledger.mojo`) records structural overhead, useful payload bits, physical `64 B` CPU cachelines / `32 B` GDDR6 sectors, and Ring-3 `RDPMC`/`RDTSCP` or GPU PTX `%clock64` (`G2_WARP_LEADER_GATE_SHMEM`) deltas with zero inner wall-clock calls.
-
----
-
-## Quick Verification
+## Build & Verify
 
 ```bash
-# 1. Day-One isolation firewall (0 Python, 0 system-temp, 0 cross-project leakage, 0 wall-clocks)
-make isolation
-
-# 2. Exhaustive 65,536-pattern BF16 + 262,144-weight FP32 0-ULP + 20/20 monotonicity + UBSan/ASan
-make cpu check-vnni test-cpu
-
-# 3. CUDA sm_86 & sm_75 build + <=38-reg / 0-spill ptxas gate + live GPU & negative-control tests
-make cuda-sm86 cuda-sm75 check-ptxas test-gpu test-negatives
-
-# 4. Mojo 1.0 CPU + live max.gpu verification (inside 40-Runtime-Deps modular pixi environment)
-mojo run -I mojo mojo/test_fold_unfold.mojo
+node scripts/check-project-isolation.mjs
+make all test-cpu test-gpu test-negatives
+./build/cps_cli --self-test
+pixi run mojo run -I mojo mojo/test_cps_mojo.mojo
 ```
