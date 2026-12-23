@@ -425,7 +425,7 @@ int cps_calibrate_offline_teacher_costates(
     const uint32_t        *calib_tokens,
     uint32_t               n_seqs,
     uint32_t               seq_len,
-    uint32_t               permanent_heavy_cols_budget,
+    float                  max_baked_col_fraction,
     CpsInteriorCalibEntry *out_calib_4L
 ) {
     if (!safetensors_dir || !calib_tokens || !out_calib_4L || n_seqs == 0U || seq_len < 2U ||
@@ -683,7 +683,7 @@ int cps_calibrate_offline_teacher_costates(
     }
     mean_g /= static_cast<double>(4U * L);
 
-    /* Continuous interior convex mapping: s_exact in [0.54, 0.80], s_prog8 in [0.14, 0.24], sum <= 0.95 < 0.99 */
+    const float clamped_max_bake = std::clamp(max_baked_col_fraction, 0.0f, 1.0f);
     for (uint32_t lr = 0; lr < L; ++lr) {
         for (uint32_t r = 0; r < 4U; ++r) {
             const uint32_t idx = lr * 4U + r;
@@ -693,14 +693,16 @@ int cps_calibrate_offline_teacher_costates(
             float s_pr = static_cast<float>(0.14 + 0.10 * ratio);
             if (s_ex + s_pr > 0.95f) s_pr = 0.95f - s_ex;
 
-            out_calib_4L[idx].layer_id             = static_cast<uint16_t>(lr);
-            out_calib_4L[idx].linear_role          = static_cast<uint16_t>(r);
-            out_calib_4L[idx].costate_g            = static_cast<float>(g);
-            out_calib_4L[idx].share_exact          = s_ex;
-            out_calib_4L[idx].share_prog8          = s_pr;
-            out_calib_4L[idx].permanent_heavy_cols = (g >= mean_g)
-                ? permanent_heavy_cols_budget
-                : (permanent_heavy_cols_budget / 2U);
+            /* Offline export-time in-layer baking fraction scaled by adjoint sensitivity g */
+            float bake_frac = static_cast<float>(clamped_max_bake * (0.40 + 0.60 * ratio));
+            bake_frac = std::clamp(bake_frac, 0.0f, clamped_max_bake);
+
+            out_calib_4L[idx].layer_id           = static_cast<uint16_t>(lr);
+            out_calib_4L[idx].linear_role        = static_cast<uint16_t>(r);
+            out_calib_4L[idx].costate_g          = static_cast<float>(g);
+            out_calib_4L[idx].share_exact        = s_ex;
+            out_calib_4L[idx].share_prog8        = s_pr;
+            out_calib_4L[idx].baked_col_fraction = bake_frac;
         }
     }
 
@@ -717,16 +719,16 @@ int cps_save_calibration_tsv(
     if (vrc != 0) return vrc;
     FILE *fp = std::fopen(tsv_path, "w");
     if (!fp) return -2;
-    std::fprintf(fp, "layer_id\tlinear_role\tcostate_g\tshare_exact\tshare_prog8\tpermanent_heavy_cols\n");
+    std::fprintf(fp, "layer_id\tlinear_role\tcostate_g\tshare_exact\tshare_prog8\tbaked_col_fraction\n");
     for (uint32_t i = 0; i < count; ++i) {
         std::fprintf(
-            fp, "%u\t%u\t%.8f\t%.6f\t%.6f\t%u\n",
+            fp, "%u\t%u\t%.8f\t%.6f\t%.6f\t%.6f\n",
             entries[i].layer_id,
             entries[i].linear_role,
             entries[i].costate_g,
             entries[i].share_exact,
             entries[i].share_prog8,
-            entries[i].permanent_heavy_cols
+            entries[i].baked_col_fraction
         );
     }
     std::fclose(fp);
@@ -748,15 +750,15 @@ int cps_load_calibration_tsv(
     while (n < max_entries && std::getline(ifs, line)) {
         if (line.empty()) continue;
         std::istringstream iss(line);
-        uint32_t lid = 0, role = 0, pcols = 0;
-        float g = 0.0f, sex = 0.0f, spr = 0.0f;
-        if (!(iss >> lid >> role >> g >> sex >> spr >> pcols)) continue;
-        out_entries[n].layer_id             = static_cast<uint16_t>(lid);
-        out_entries[n].linear_role          = static_cast<uint16_t>(role);
-        out_entries[n].costate_g            = g;
-        out_entries[n].share_exact          = sex;
-        out_entries[n].share_prog8          = spr;
-        out_entries[n].permanent_heavy_cols = pcols;
+        uint32_t lid = 0, role = 0;
+        float g = 0.0f, sex = 0.0f, spr = 0.0f, bfrac = 0.0f;
+        if (!(iss >> lid >> role >> g >> sex >> spr >> bfrac)) continue;
+        out_entries[n].layer_id           = static_cast<uint16_t>(lid);
+        out_entries[n].linear_role        = static_cast<uint16_t>(role);
+        out_entries[n].costate_g          = g;
+        out_entries[n].share_exact        = sex;
+        out_entries[n].share_prog8        = spr;
+        out_entries[n].baked_col_fraction = bfrac;
         ++n;
     }
     *out_count = n;
@@ -1016,51 +1018,41 @@ int cps_transformer_streamed_gpu_rollout(
         return -10;
     }
 
-    /* Solve 3-Zone residency plan if in Regime 3 */
+    /* Solve 3-Zone layer residency plan if in Regime 3 (zero runtime heavy-hitter sidecars!) */
     CpsThreeZonePlan z3_plan;
     std::memset(&z3_plan, 0, sizeof(z3_plan));
     if (regime == CPS_REGIME3_THREE_ZONE_HYBRID) {
-        const uint64_t attn_b = static_cast<uint64_t>(mats[0].header.cols_k) * (mats[0].header.rows_n_pad / 2U) +
-                                static_cast<uint64_t>(mats[1].header.cols_k) * (mats[1].header.rows_n_pad / 2U);
-        const uint64_t mlp_b  = static_cast<uint64_t>(mats[2].header.cols_k) * (mats[2].header.rows_n_pad / 2U) +
-                                static_cast<uint64_t>(mats[3].header.cols_k) * (mats[3].header.rows_n_pad / 2U);
-        const uint64_t avg_plug_col = static_cast<uint64_t>(cps_pad_rows64(max_rows));
-        /* Already charged Zone 1B + Zone 2 + Zone 3 inside streamer; pass remaining budget for Zone 1A */
+        const size_t elem_b = (cfg.source_dtype == CPS_SRC_FP32) ? 4ULL : 2ULL;
+        auto approx_base_b = [&](const CpsCompressedMatrix &mt) -> uint64_t {
+            const uint64_t fold_c = cps_folded_cols_count(&mt.header);
+            return static_cast<uint64_t>(mt.header.cols_k) * 4ULL +
+                   static_cast<uint64_t>(mt.header.baked_cols_count) * mt.header.rows_n_pad * elem_b +
+                   fold_c + fold_c * (mt.header.rows_n_pad / 2U) + 256ULL;
+        };
+        const uint64_t attn_b = approx_base_b(mats[0]) + approx_base_b(mats[1]);
+        const uint64_t mlp_b  = approx_base_b(mats[2]) + approx_base_b(mats[3]);
         const uint64_t used_so_far = cps_gpu_streamer_allocated_vram(st);
         const uint64_t rem_for_z1a = (vram_budget_bytes > used_so_far) ? (vram_budget_bytes - used_so_far) : 0ULL;
-        cps_solve_3zone_residency(L, attn_b, mlp_b, avg_plug_col, 0ULL, 0ULL, rem_for_z1a + 2ULL * std::max(attn_b, mlp_b), &z3_plan);
+        cps_solve_3zone_residency(L, attn_b, mlp_b, 0ULL, 0ULL, rem_for_z1a + 2ULL * std::max(attn_b, mlp_b), &z3_plan);
     }
 
-    /* Register all 4*L linear projections into streamer (with Zone 1A base residency + permanent heavy hitters!) */
+    /* Register all 4*L linear projections into streamer (baked weights are already inside mats[uid]!) */
     std::vector<CpsRegisteredLinear *> reg_lins(4U * L, nullptr);
     std::vector<CpsRecencyBitsetW8> recency(4U * L);
+    uint64_t total_baked_cols = 0ULL;
 
     for (uint32_t lr = 0; lr < L; ++lr) {
         for (uint32_t r = 0; r < 4U; ++r) {
             const uint32_t uid = lr * 4U + r;
             cps_recency_w8_init(&recency[uid], mats[uid].header.cols_k);
+            total_baked_cols += mats[uid].header.baked_cols_count;
 
             int keep_base = 0;
-            uint32_t perm_cnt = 0U;
             if (regime == CPS_REGIME1_RESIDENT_BASE) {
                 keep_base = 1;
             } else if (regime == CPS_REGIME3_THREE_ZONE_HYBRID) {
                 if (lr < z3_plan.zone1a_full_resident_layers) keep_base = 1;
                 else if (z3_plan.zone1a_all_attn_resident && (r == 0U || r == 1U)) keep_base = 1;
-                perm_cnt = calib_4L ? std::min<uint32_t>(calib_4L[uid].permanent_heavy_cols, z3_plan.zone1a_hot_cols_per_linear)
-                                    : z3_plan.zone1a_hot_cols_per_linear;
-            }
-
-            /* Select top perm_cnt columns by exact ||Delta_{:,k}||_2 to bake permanently in Zone 1A */
-            std::vector<uint32_t> perm_cols;
-            if (perm_cnt > 0U) {
-                std::vector<uint32_t> idx(mats[uid].header.cols_k);
-                std::iota(idx.begin(), idx.end(), 0U);
-                std::sort(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) {
-                    return col_l2[uid][a] > col_l2[uid][b];
-                });
-                perm_cnt = std::min<uint32_t>(perm_cnt, static_cast<uint32_t>(idx.size()));
-                perm_cols.assign(idx.begin(), idx.begin() + perm_cnt);
             }
 
             rc = cps_gpu_register_linear(
@@ -1070,9 +1062,6 @@ int cps_transformer_streamed_gpu_rollout(
                 static_cast<CpsLinearRole>(r),
                 &mats[uid],
                 keep_base,
-                perm_cols.empty() ? nullptr : perm_cols.data(),
-                static_cast<uint32_t>(perm_cols.size()),
-                top_exact_tier,
                 &reg_lins[uid]
             );
             if (rc != 0) {
@@ -1143,7 +1132,7 @@ int cps_transformer_streamed_gpu_rollout(
         }
     }
 
-    uint64_t total_h2d = 0ULL, total_perm = 0ULL, total_hits = 0ULL, total_misses = 0ULL;
+    uint64_t total_h2d = 0ULL, total_hits = 0ULL, total_misses = 0ULL;
     uint64_t total_spills = 0ULL, total_conflicts = 0ULL, total_clks = 0ULL;
     uint32_t draft_proposed = 0U, draft_accepted = 0U;
     float shadow_lambda = 1.0f;
@@ -1172,6 +1161,7 @@ int cps_transformer_streamed_gpu_rollout(
                 int prc = cps_emit_pointers_from_activation_host(
                     h_act_buf.data(),
                     cols_k,
+                    mats[uid].col_map,
                     col_l2[uid].data(),
                     mats[uid].e_max,
                     &dyn_cal,
@@ -1193,7 +1183,6 @@ int cps_transformer_streamed_gpu_rollout(
             if (src != 0) return src;
             if (mode != 2) {
                 total_h2d       += tel.h2d_fresh_bytes_transferred;
-                total_perm      += tel.permanent_heavy_hits;
                 total_hits      += tel.cache_hits;
                 total_misses    += tel.cache_misses;
                 total_spills    += tel.spill_arena_allocs;
@@ -1354,7 +1343,7 @@ int cps_transformer_streamed_gpu_rollout(
         out_summary->vram_budget_bytes          = vram_budget_bytes;
         out_summary->peak_vram_allocated_bytes  = peak_vram;
         out_summary->total_h2d_bytes            = total_h2d;
-        out_summary->total_permanent_heavy_hits = total_perm;
+        out_summary->total_baked_layer_cols     = total_baked_cols;
         out_summary->total_cache_hits           = total_hits;
         out_summary->total_cache_misses         = total_misses;
         out_summary->total_spill_allocs         = total_spills;

@@ -1,8 +1,8 @@
 /* cps_cli.cpp — Native CLI for Project 6 (Compressed Plug Streamer).
  *
  * Modes:
- *   --self-test [receipt.json]   : Run full multi-layer SafeTensors convert + adjoint costates +
- *                                  (when GPU present) Regime 1 / Regime 2 / 3-Zone 0-ULP & Two-Leg LTT
+ *   --self-test [receipt.json]   : Offline adjoint costates -> export-time in-layer baked CPSMDL01
+ *                                  bundle -> (when GPU present) 3-Zone 0-ULP & Two-Leg LTT proof
  *   --convert-safetensors <in> <out>
  *   --calibrate-costates <in> <out.tsv>
  *   --inject-bang-bang           : Negative control verifying fail-closed exit code 3
@@ -63,9 +63,9 @@ int run_full_selftest(const char *receipt_path) {
     cfg.n_q_heads       = 4U;
     cfg.n_kv_heads      = 2U;
     cfg.head_dim        = 32U;
-    cfg.rot_dim         = 24U; /* Partial RoPE + LongRoPE scale */
+    cfg.rot_dim         = 24U;
     cfg.vocab_size      = 320U;
-    cfg.tied_embeddings = 0;   /* Untied chunked lm_head */
+    cfg.tied_embeddings = 0;
     cfg.rms_eps         = 1e-5f;
     cfg.rope_theta      = 10000.0;
     cfg.rope_scale      = 1.190238f;
@@ -76,22 +76,13 @@ int run_full_selftest(const char *receipt_path) {
         return 10;
     }
 
-    CpsTransformerConfig parsed_cfg{};
-    uint64_t raw_lin_bytes = 0ULL, comp_lin_bytes = 0ULL;
-    CpsCausalBitLedgerRecord64 m4_conv{};
-    if (cps_safetensors_convert_to_bundle(
-            st_dir.c_str(), bundle_dir.c_str(), &parsed_cfg, &raw_lin_bytes, &comp_lin_bytes, &m4_conv) != 0 ||
-        cps_m4_validate_record(&m4_conv) != CPS_M4_OK) {
-        std::fprintf(stderr, "[FAIL] SafeTensors -> CPSMDL01 conversion failed\n");
-        return 11;
-    }
-
+    /* 1. Offline terminal logit-margin adjoint costate calibration (determines in-layer bake fraction) */
     const uint32_t calib_seqs[8] = {11U, 42U, 73U, 108U, 19U, 88U, 144U, 211U};
     std::vector<CpsInteriorCalibEntry> calib(4U * cfg.n_layers);
-    if (cps_calibrate_offline_teacher_costates(st_dir.c_str(), calib_seqs, 2U, 4U, 8U, calib.data()) != 0 ||
+    if (cps_calibrate_offline_teacher_costates(st_dir.c_str(), calib_seqs, 2U, 4U, 0.10f, calib.data()) != 0 ||
         cps_save_calibration_tsv(calib_tsv.c_str(), calib.data(), static_cast<uint32_t>(calib.size())) != 0) {
         std::fprintf(stderr, "[FAIL] Offline BF16 adjoint costate calibration failed\n");
-        return 12;
+        return 11;
     }
 
     std::vector<CpsInteriorCalibEntry> loaded_calib(4U * cfg.n_layers);
@@ -99,6 +90,18 @@ int run_full_selftest(const char *receipt_path) {
     if (cps_load_calibration_tsv(calib_tsv.c_str(), loaded_calib.data(), static_cast<uint32_t>(loaded_calib.size()), &loaded_cnt) != 0 ||
         loaded_cnt != 4U * cfg.n_layers) {
         std::fprintf(stderr, "[FAIL] FlightCalibration TSV reload failed\n");
+        return 11;
+    }
+
+    /* 2. Export CPSMDL01 bundle with high-sensitivity columns BAKED DIRECTLY INTO THE MODEL LAYERS */
+    CpsTransformerConfig parsed_cfg{};
+    uint64_t raw_lin_bytes = 0ULL, comp_lin_bytes = 0ULL;
+    CpsCausalBitLedgerRecord64 m4_conv{};
+    if (cps_safetensors_convert_to_bundle_with_calib(
+            st_dir.c_str(), bundle_dir.c_str(), calib.data(), &parsed_cfg,
+            &raw_lin_bytes, &comp_lin_bytes, &m4_conv) != 0 ||
+        cps_m4_validate_record(&m4_conv) != CPS_M4_OK) {
+        std::fprintf(stderr, "[FAIL] SafeTensors -> in-layer baked CPSMDL01 conversion failed\n");
         return 12;
     }
 
@@ -133,7 +136,7 @@ int run_full_selftest(const char *receipt_path) {
         std::vector<uint32_t> teacher_tokens(gen_len);
         for (uint32_t t = 0; t < gen_len; ++t) teacher_tokens[t] = teacher_free[t].top1_token;
 
-        /* 1. Full-Plug 0.0-ULP Bit-Exact Verification in 3-Zone Regime 3 under hard 8 MiB VRAM cap */
+        /* 3. Full-Plug 0.0-ULP Bit-Exact Verification in 3-Zone Regime 3 under hard 8 MiB VRAM cap */
         std::vector<CpsDecodeStepTrace> exact_3zone_steps(gen_len);
         std::vector<float> exact_3zone_logits(gen_len * cfg.vocab_size);
         CpsDecodeRunSummary exact_3zone_sum{};
@@ -160,7 +163,7 @@ int run_full_selftest(const char *receipt_path) {
             return 15;
         }
 
-        /* 2. Pointer-Driven Continuous Interior G-FOLD + Async Base-Draft Lookahead + Two-Leg Teacher LTT */
+        /* 4. Pointer-Driven Continuous Interior Prefetch (only over non-baked folded cols!) + Two-Leg LTT */
         std::vector<CpsDecodeStepTrace> ptr_forced_steps(gen_len), ptr_free_steps(gen_len);
         std::vector<float> ptr_forced_logits(gen_len * cfg.vocab_size), ptr_free_logits(gen_len * cfg.vocab_size);
         CpsDecodeRunSummary ptr_forced_sum{};
@@ -181,7 +184,6 @@ int run_full_selftest(const char *receipt_path) {
             teacher_free.data(), teacher_free_logits.data(),
             ptr_forced_steps.data(), ptr_forced_logits.data(), gen_len, cfg.vocab_size, &ltt_forced);
 
-        /* Leg 2: Evaluate dense BF16 teacher along candidate's own free-running self-prefix */
         std::vector<uint32_t> cand_free_tokens(gen_len);
         for (uint32_t t = 0; t < gen_len; ++t) cand_free_tokens[t] = ptr_free_steps[t].top1_token;
         std::vector<CpsDecodeStepTrace> teacher_on_self(gen_len);
@@ -215,7 +217,7 @@ int run_full_selftest(const char *receipt_path) {
         std::fprintf(
             fp,
             "{\n"
-            "  \"schema\": \"compressed-plug-streamer-selftest-receipt/1\",\n"
+            "  \"schema\": \"compressed-plug-streamer-selftest-receipt/2\",\n"
             "  \"project\": \"Project 6 — Compressed Plug Streamer\",\n"
             "  \"gpu_executed\": %s,\n"
             "  \"gpu_device\": \"%s\",\n"
@@ -223,11 +225,12 @@ int run_full_selftest(const char *receipt_path) {
             "  \"raw_bf16_linear_bytes\": %llu,\n"
             "  \"compressed_0ulp_linear_bytes\": %llu,\n"
             "  \"lossless_bf16_bits_per_weight\": %.4f,\n"
+            "  \"in_layer_baked_cols_total\": %llu,\n"
             "  \"full_plug_3zone_max_ulp_vs_dense_bf16\": %u,\n"
             "  \"full_plug_3zone_max_abs_logit_diff\": %.8f,\n"
             "  \"vram_budget_bytes\": %llu,\n"
             "  \"peak_vram_allocated_bytes\": %llu,\n"
-            "  \"permanent_heavy_hits\": %llu,\n"
+            "  \"total_h2d_bytes\": %llu,\n"
             "  \"srrip_cache_hits\": %llu,\n"
             "  \"srrip_cache_misses\": %llu,\n"
             "  \"spill_arena_allocs\": %llu,\n"
@@ -245,11 +248,12 @@ int run_full_selftest(const char *receipt_path) {
             static_cast<unsigned long long>(raw_lin_bytes),
             static_cast<unsigned long long>(comp_lin_bytes),
             bpw,
+            static_cast<unsigned long long>(ptr_free_sum.total_baked_layer_cols),
             max_ulp,
             max_abs_diff,
             static_cast<unsigned long long>(vram_cap),
             static_cast<unsigned long long>(ptr_free_sum.peak_vram_allocated_bytes),
-            static_cast<unsigned long long>(ptr_free_sum.total_permanent_heavy_hits),
+            static_cast<unsigned long long>(ptr_free_sum.total_h2d_bytes),
             static_cast<unsigned long long>(ptr_free_sum.total_cache_hits),
             static_cast<unsigned long long>(ptr_free_sum.total_cache_misses),
             static_cast<unsigned long long>(ptr_free_sum.total_spill_allocs),
@@ -266,14 +270,15 @@ int run_full_selftest(const char *receipt_path) {
 
     fs::remove_all(scratch_root);
     std::printf(
-        "CPS_SELFTEST_ALL_GREEN gpu=%s layers=%u bpw=%.3f full_plug_ulp=%u vram=%llu/%llu perm_hits=%llu cache_hits=%llu conflicts=%llu ltt_flips=%u/%u kv_vel_max=%.5f\n",
+        "CPS_SELFTEST_ALL_GREEN gpu=%s layers=%u bpw=%.3f baked_cols=%llu full_plug_ulp=%u vram=%llu/%llu h2d=%llu cache_hits=%llu conflicts=%llu ltt_flips=%u/%u kv_vel_max=%.5f\n",
         gpu_name.c_str(),
         cfg.n_layers,
         bpw,
+        static_cast<unsigned long long>(ptr_free_sum.total_baked_layer_cols),
         max_ulp,
         static_cast<unsigned long long>(ptr_free_sum.peak_vram_allocated_bytes),
         static_cast<unsigned long long>(vram_cap),
-        static_cast<unsigned long long>(ptr_free_sum.total_permanent_heavy_hits),
+        static_cast<unsigned long long>(ptr_free_sum.total_h2d_bytes),
         static_cast<unsigned long long>(ptr_free_sum.total_cache_hits),
         static_cast<unsigned long long>(ptr_free_sum.total_pin_conflicts),
         ltt_forced.decided_flips_delta_0250,
@@ -293,7 +298,7 @@ int main(int argc, char **argv) {
 
     const std::string cmd = argv[1];
     if (cmd == "--inject-bang-bang") {
-        CpsInteriorCalibEntry bad{0U, 0U, 1.0f, 1.0f, 0.0f, 0U};
+        CpsInteriorCalibEntry bad{0U, 0U, 1.0f, 1.0f, 0.0f, 0.0f};
         return cps_validate_interior_entry(&bad);
     }
     if (cmd == "--inject-stale-cache") {
@@ -342,7 +347,7 @@ int main(int argc, char **argv) {
         fs::remove_all(tmp_b);
         if (rc != 0) return rc;
         cal.resize(4U * cfg.n_layers);
-        rc = cps_calibrate_offline_teacher_costates(argv[2], seqs, 2U, 4U, 8U, cal.data());
+        rc = cps_calibrate_offline_teacher_costates(argv[2], seqs, 2U, 4U, 0.10f, cal.data());
         if (rc == 0) rc = cps_save_calibration_tsv(argv[3], cal.data(), static_cast<uint32_t>(cal.size()));
         return rc;
     }

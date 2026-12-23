@@ -1,11 +1,13 @@
-# Mojo 1.0 3-Zone Permanent Heavy Hitters + WAYS=16 2-Bit SRRIP CacheArena + SpillArena,
+# Mojo 1.0 In-Layer Baked + WAYS=16 2-Bit SRRIP CacheArena + SpillArena,
 # W=8 Recency Bitset, Continuous Interior Costate Validator, and Pointer Miss-Delta Reconciler.
+# Zero runtime heavy-hitter sidecars: baked columns live directly inside the layer (bit 31 of col_map).
 
 from .bitplane import CPS_TIER0_BASE_4B, CPS_TIER1_PROG_8B
 
 comptime CPS_CACHE_WAYS = 16
 comptime CPS_INTERIOR_S_FLOOR = Float32(0.01)
 comptime CPS_INTERIOR_S_CAP = Float32(0.99)
+comptime CPS_COL_BAKED_FLAG = UInt32(0x80000000)
 
 
 @fieldwise_init
@@ -22,7 +24,7 @@ struct InteriorCalibEntry(Copyable, ImplicitlyCopyable, Movable, TrivialRegister
     var costate_g: Float32
     var share_exact: Float32
     var share_prog8: Float32
-    var permanent_heavy_cols: UInt32
+    var baked_col_fraction: Float32
 
 
 def validate_interior_calib(entry: InteriorCalibEntry) raises:
@@ -32,6 +34,8 @@ def validate_interior_calib(entry: InteriorCalibEntry) raises:
         raise Error("BANG_BANG_REJECTED_EXIT_3: share_exact outside continuous interior [0.01, 0.99]")
     if entry.share_prog8 < Float32(0.0) or (entry.share_exact + entry.share_prog8) > CPS_INTERIOR_S_CAP:
         raise Error("BANG_BANG_REJECTED_EXIT_3: combined share reaches or exceeds 1.0 bang-bang cliff")
+    if entry.baked_col_fraction < Float32(0.0) or entry.baked_col_fraction > Float32(1.0):
+        raise Error("BANG_BANG_REJECTED_EXIT_3: invalid baked_col_fraction")
 
 
 struct RecencyBitsetW8(Movable):
@@ -70,7 +74,6 @@ struct SrripArenaW16(Movable):
     var tiers: List[Int32]
     var rrpv: List[UInt8]
     var pinned: List[Bool]
-    var permanent_hits: Int
     var hits: Int
     var misses: Int
     var spill_allocs: Int
@@ -84,7 +87,6 @@ struct SrripArenaW16(Movable):
         self.tiers = List[Int32](length=total, fill=Int32(0))
         self.rrpv = List[UInt8](length=total, fill=UInt8(3))
         self.pinned = List[Bool](length=total, fill=False)
-        self.permanent_hits = 0
         self.hits = 0
         self.misses = 0
         self.spill_allocs = 0
@@ -111,7 +113,7 @@ struct SrripArenaW16(Movable):
     def stage_plan_for_linear(
         mut self,
         linear_uid: UInt16,
-        perm_heavy_mask: Span[Bool, _],
+        col_map: Span[UInt32, _],
         plan: Span[ChannelPlanEntry, _],
     ):
         var pinned_slots = List[Int]()
@@ -120,14 +122,15 @@ struct SrripArenaW16(Movable):
         for i in range(len(plan)):
             var k = Int(plan[i].col_k)
             var req_tier = plan[i].tier
-            if Int(req_tier) <= CPS_TIER0_BASE_4B:
+            if Int(req_tier) <= CPS_TIER0_BASE_4B or k < 0 or k >= len(col_map):
                 continue
 
-            if k >= 0 and k < len(perm_heavy_mask) and perm_heavy_mask[k]:
-                self.permanent_hits += 1
+            # Columns baked directly into the layer carry zero plugs and skip the arena completely
+            if (col_map[k] & CPS_COL_BAKED_FLAG) != UInt32(0):
                 continue
 
-            var tag = (UInt64(linear_uid) << UInt64(32)) | UInt64(k)
+            var f = UInt64(col_map[k])
+            var tag = (UInt64(linear_uid) << UInt64(32)) | f
             var set_idx = Int((tag * UInt64(0x9E3779B185EBCA87)) % UInt64(self.num_sets))
             var base = set_idx * CPS_CACHE_WAYS
 

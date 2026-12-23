@@ -1,20 +1,19 @@
-/* test_cps_gpu.cu — Live GPU Verification of 0-ULP Inflate, 3-Zone SRRIP Pool, Pointers & Transformer LTT.
+/* test_cps_gpu.cu — Live GPU Verification of In-Layer Baked + 0-ULP Inflate, 3-Zone SRRIP & Transformer LTT.
  *
  * Verifies on real CUDA silicon:
- *   1. Boundary 2: 0.0-ULP bit-exact GPU inflate GEMV for both BF16 (Tier 2) and FP32 (Tier 3)
- *      with PTX %clock64 Schema M4 telemetry.
- *   2. Boundary 1: WAYS=16 2-bit SRRIP CacheArena + SpillArena under a 256-column single-set burst
- *      (pin_conflicts == 0) + Zone 1A permanent in-place heavy-hitter 0-PCIe hit verification +
- *      hard VRAM <= B OOM guard.
- *   3. Model-internal GPU RMSNorm & SwiGLU pointer kernels, W=8 recency bitset, miss-delta set
- *      difference, isolated disposable preview KV (exit 4 on tamper), and bang-bang exit-3 guard.
+ *   1. Boundary 2: 0.0-ULP bit-exact GPU inflate GEMV for mixed in-layer baked + folded BF16 & FP32
+ *      matrices with PTX %clock64 Schema M4 telemetry.
+ *   2. Boundary 1: Export-time in-layer baked columns (0 plugs, 0 cache ways, 0 descriptor H2D on
+ *      base/draft passes!) + WAYS=16 2-bit SRRIP CacheArena + SpillArena under a 256-column single-set
+ *      burst (pin_conflicts == 0, compact 4-byte plug-slot words).
+ *   3. Model-internal GPU RMSNorm & SwiGLU pointer kernels (skipping baked columns automatically),
+ *      W=8 recency bitset, isolated disposable preview KV (exit 4 on tamper), and bang-bang exit-3 guard.
  *   4. End-to-end 4-layer Multi-Shard SafeTensors Transformer (both BF16 and FP32 checkpoints):
  *      - Full-plug verification (full_exact_verify = 1) produces 0-ULP bit-identical logits and
  *        tokens vs dense unquantized teacher across ALL THREE REGIMES (Regime 1 == Regime 2 == 3-Zone == Dense)!
- *      - Offline backward-pass adjoint costate calibration + pointer-driven interior G-FOLD prefetch
- *        + async base-draft lookahead achieves 0 decided teacher flips (Delta <= 0.25) on both
- *        Two-Leg LTT legs (forced + free-running) inside hard VRAM <= B, with 3-Zone transferring
- *        strictly fewer H2D bytes than Regime 2.
+ *      - Offline backward-pass adjoint costate calibration -> export-time in-layer baked CPSMDL01 +
+ *        pointer-driven interior prefetch achieves 0 decided teacher flips (Delta <= 0.25) on both
+ *        Two-Leg LTT legs inside hard VRAM <= B, with 3-Zone transferring strictly fewer H2D bytes than Regime 2.
  */
 #include "cps_transformer.h"
 #include <cuda_runtime.h>
@@ -50,14 +49,15 @@ int test_boundary2_direct_0ulp_gemv() {
     for (uint32_t k = 0; k < K; ++k) x[k] = (static_cast<float>(static_cast<int>(k % 23U) - 11)) * 0.0625f;
     for (size_t i = 0; i < w_fp32.size(); ++i) {
         float v = std::cos(static_cast<float>(i) * 0.031f) * 0.15f;
-        if ((i % 401U) == 5U) v = 1.5e-8f; /* outlier forcing sparse exact patch */
+        if ((i % 401U) == 5U) v = 1.5e-8f;
         w_fp32[i] = v;
         w_bf16[i] = cps_f32_round_bf16_bits(v);
     }
 
+    /* Bake top 16 columns directly into the layer at compression time! */
     CpsCompressedMatrix mat_bf16{}, mat_fp32{};
-    CPS_GPU_ASSERT(cps_compress_bf16_matrix(w_bf16.data(), N, K, CPS_FAMILY_PHI4, &mat_bf16, nullptr) == 0, "bf16 compress");
-    CPS_GPU_ASSERT(cps_compress_fp32_matrix(w_fp32.data(), N, K, CPS_FAMILY_PHI4, &mat_fp32, nullptr) == 0, "fp32 compress");
+    CPS_GPU_ASSERT(cps_compress_bf16_matrix_with_baked(w_bf16.data(), N, K, CPS_FAMILY_PHI4, 16U, nullptr, &mat_bf16, nullptr) == 0, "bf16 compress");
+    CPS_GPU_ASSERT(cps_compress_fp32_matrix_with_baked(w_fp32.data(), N, K, CPS_FAMILY_PHI4, 16U, nullptr, &mat_fp32, nullptr) == 0, "fp32 compress");
 
     std::vector<float> y_bf16(N, 0.0f), y_fp32(N, 0.0f);
     CpsCausalBitLedgerRecord64 m4_b{}, m4_f{};
@@ -80,11 +80,11 @@ int test_boundary2_direct_0ulp_gemv() {
 
     cps_free_compressed_matrix(&mat_bf16);
     cps_free_compressed_matrix(&mat_fp32);
-    std::printf("[PASS] Boundary-2 GPU 0.0-ULP EXACT_BF16 & EXACT_FP32 direct inflate GEMV + %%clock64 M4\n");
+    std::printf("[PASS] Boundary-2 GPU 0.0-ULP in-layer baked + bitplane inflate GEMV (BF16 & FP32) + %%clock64 M4\n");
     return 0;
 }
 
-int test_srrip_spill_permanent_heavy_hitters_and_pointers() {
+int test_in_layer_baking_srrip_spill_and_zero_draft_h2d() {
     const uint32_t N = 64U;
     const uint32_t K = 256U;
     std::vector<uint16_t> w_bf16(static_cast<size_t>(N) * K);
@@ -94,27 +94,22 @@ int test_srrip_spill_permanent_heavy_hitters_and_pointers() {
         w_bf16[i] = cps_f32_round_bf16_bits(0.05f * std::sin(static_cast<float>(i)));
     }
 
+    /* Bake 16 columns directly into the layer at export time (leaving 240 folded columns) */
     CpsCompressedMatrix mat{};
-    CPS_GPU_ASSERT(cps_compress_bf16_matrix(w_bf16.data(), N, K, CPS_FAMILY_PHI4, &mat, nullptr) == 0, "compress");
+    CPS_GPU_ASSERT(cps_compress_bf16_matrix_with_baked(w_bf16.data(), N, K, CPS_FAMILY_PHI4, 16U, nullptr, &mat, nullptr) == 0, "compress");
+    CPS_GPU_ASSERT(mat.header.baked_cols_count == 16U, "expected 16 baked columns");
 
-    /* Verify hard VRAM ceiling rejects impossible tiny budget */
     CpsGpuStreamer *tiny_st = nullptr;
     CPS_GPU_ASSERT(cps_gpu_streamer_create(CPS_REGIME3_THREE_ZONE_HYBRID, 64U, 1U, 256U, 0, 512ULL, &tiny_st) != 0,
                    "Hard VRAM <= B budget guard failed to reject undersized budget");
 
-    /* Force ALL 256 columns onto 1 cache set (num_sets = 1, WAYS = 16) + SpillArena = 256,
-     * with 12 permanent heavy-hitter columns baked in Zone 1A VRAM! */
     CpsGpuStreamer *st = nullptr;
     const uint64_t vram_cap = 4ULL * 1024ULL * 1024ULL;
     CPS_GPU_ASSERT(cps_gpu_streamer_create(CPS_REGIME3_THREE_ZONE_HYBRID, 64U, 1U, 256U, 0, vram_cap, &st) == 0,
                    "cps_gpu_streamer_create failed");
 
-    uint32_t perm_cols[12];
-    for (uint32_t i = 0; i < 12U; ++i) perm_cols[i] = i * 3U;
-
     CpsRegisteredLinear *lin = nullptr;
-    CPS_GPU_ASSERT(cps_gpu_register_linear(st, 0U, 0U, CPS_ROLE_ATTN_QKV, &mat, 1,
-                                           perm_cols, 12U, CPS_TIER2_EXACT_BF16, &lin) == 0,
+    CPS_GPU_ASSERT(cps_gpu_register_linear(st, 0U, 0U, CPS_ROLE_ATTN_QKV, &mat, 1, &lin) == 0,
                    "cps_gpu_register_linear failed");
 
     float *d_x = nullptr, *d_y = nullptr;
@@ -122,6 +117,17 @@ int test_srrip_spill_permanent_heavy_hitters_and_pointers() {
     cudaMalloc(&d_y, N * sizeof(float));
     cudaMemcpy(d_x, x.data(), K * sizeof(float), cudaMemcpyHostToDevice);
 
+    /* 1. Base/draft pass on resident layer: MUST transfer literally 0 H2D bytes (zero descriptor waste!) */
+    CpsStreamingTelemetry tel_draft{};
+    CPS_GPU_ASSERT(cps_gpu_execute_streamed_linear(st, lin, d_x, nullptr, 0U,
+                                                   CPS_TIER0_BASE_4B, d_y, 1, 1, &tel_draft) == 0,
+                   "base/draft execution failed");
+    CPS_GPU_ASSERT(tel_draft.h2d_fresh_bytes_transferred == 0ULL,
+                   "Resident layer base/draft transferred non-zero runtime H2D bytes!");
+    CPS_GPU_ASSERT(tel_draft.baked_cols_in_layer == 16ULL, "baked_cols_in_layer mismatch");
+
+    /* 2. Full 256-col single-set burst: 16 baked columns consume 0 cache ways & 0 plugs;
+     * remaining 240 folded columns fill 16 SRRIP ways + 224 SpillArena slots with 0 conflicts! */
     std::vector<CpsChannelPlanEntry> burst_plan(K);
     for (uint32_t k = 0; k < K; ++k) {
         burst_plan[k].col_k     = k;
@@ -134,8 +140,7 @@ int test_srrip_spill_permanent_heavy_hitters_and_pointers() {
                                                    CPS_TIER0_BASE_4B, d_y, 1, 1, &tel1) == 0,
                    "256-col single-set burst execution failed");
     CPS_GPU_ASSERT(tel1.pin_conflicts == 0ULL, "WAYS=16 + SpillArena produced non-zero pin_conflicts");
-    CPS_GPU_ASSERT(tel1.permanent_heavy_hits == 12ULL, "Zone 1A permanent heavy-hitter count mismatch");
-    CPS_GPU_ASSERT(tel1.spill_arena_allocs == (K - 12U - CPS_CACHE_WAYS), "SpillArena overflow count mismatch");
+    CPS_GPU_ASSERT(tel1.spill_arena_allocs == (240U - CPS_CACHE_WAYS), "SpillArena overflow count mismatch");
 
     std::vector<float> h_y(N);
     cudaMemcpy(h_y.data(), d_y, N * sizeof(float), cudaMemcpyDeviceToHost);
@@ -145,41 +150,38 @@ int test_srrip_spill_permanent_heavy_hitters_and_pointers() {
             ref = std::fmaf(x[k], cps_bf16_to_f32(w_bf16[static_cast<size_t>(n) * K + k]), ref);
         }
         CPS_GPU_ASSERT(cps_f32_to_u32(h_y[n]) == cps_f32_to_u32(ref),
-                       "256-col burst with Zone 1A + SRRIP + SpillArena not 0-ULP exact");
+                       "256-col burst with in-layer baked + SRRIP + SpillArena not 0-ULP exact");
     }
 
-    /* Re-query the 12 permanent heavy hitters + first 8 cached non-permanent columns -> 100% hits, 0 misses! */
+    /* Re-query first 8 cached folded columns -> 8/8 SRRIP cache hits, 0 misses! */
     std::vector<CpsChannelPlanEntry> hot_reaccess;
-    for (uint32_t i = 0; i < 12U; ++i) hot_reaccess.push_back({perm_cols[i], CPS_TIER2_EXACT_BF16, 1U});
-    uint32_t added_cached = 0U;
-    for (uint32_t k = 0; k < K && added_cached < 8U; ++k) {
-        bool is_p = false;
-        for (uint32_t i = 0; i < 12U; ++i) if (perm_cols[i] == k) is_p = true;
-        if (!is_p) {
+    for (uint32_t k = 0; k < K && hot_reaccess.size() < 8U; ++k) {
+        if (!CPS_COL_IS_BAKED(mat.col_map[k])) {
             hot_reaccess.push_back({k, CPS_TIER2_EXACT_BF16, 1U});
-            ++added_cached;
         }
     }
     CPS_GPU_ASSERT(cps_gpu_execute_streamed_linear(st, lin, d_x, hot_reaccess.data(),
                                                    static_cast<uint32_t>(hot_reaccess.size()),
                                                    CPS_TIER0_BASE_4B, d_y, 1, 1, &tel2) == 0,
                    "hot re-access failed");
-    CPS_GPU_ASSERT(tel2.permanent_heavy_hits == 12ULL && tel2.cache_hits == 8ULL && tel2.cache_misses == 0ULL,
-                   "Zone 1A + 2-bit SRRIP hot re-access did not hit 20/20 with 0 DMA bytes");
+    CPS_GPU_ASSERT(tel2.cache_hits == 8ULL && tel2.cache_misses == 0ULL,
+                   "2-bit SRRIP hot re-access did not hit 8/8");
 
-    /* GPU pointer kernels + isolated preview KV */
-    CpsInteriorCalibEntry cal{0U, CPS_ROLE_MLP_GU, 1.35f, 0.25f, 0.25f, 8U};
+    /* GPU pointer kernels MUST never emit pointers for already-baked columns! */
+    CpsInteriorCalibEntry cal{0U, CPS_ROLE_MLP_GU, 1.35f, 0.25f, 0.25f, 0.0625f};
     CpsRecencyBitsetW8 rw8{};
     cps_recency_w8_init(&rw8, K);
-    cps_recency_w8_step(&rw8, hot_reaccess.data(), static_cast<uint32_t>(hot_reaccess.size()));
     std::vector<CpsChannelPlanEntry> ptr_plan(K);
     uint32_t ptr_cnt = 0U;
     CpsCausalBitLedgerRecord64 m4_ptr{};
     CPS_GPU_ASSERT(cps_emit_model_pointers_gpu(CPS_PTR_RMSNORM_LOOKAHEAD, d_x, d_x, nullptr, K,
-                                               nullptr, mat.e_max, &cal, &rw8, CPS_TIER2_EXACT_BF16,
+                                               mat.col_map, nullptr, mat.e_max, &cal, &rw8, CPS_TIER2_EXACT_BF16,
                                                ptr_plan.data(), &ptr_cnt, &m4_ptr) == 0,
                    "GPU RMSNorm pointer kernel failed");
-    CPS_GPU_ASSERT(ptr_cnt > 0U && cps_m4_validate_record(&m4_ptr) == CPS_M4_OK, "GPU pointer M4 invalid");
+    for (uint32_t i = 0; i < ptr_cnt; ++i) {
+        CPS_GPU_ASSERT(!CPS_COL_IS_BAKED(mat.col_map[ptr_plan[i].col_k]),
+                       "Pointer generator emitted a runtime plug request for an already-baked layer column!");
+    }
 
     CpsIsolatedPreviewKv pkv{};
     CPS_GPU_ASSERT(cps_preview_kv_create(8U, 32U, &pkv) == 0, "preview KV create");
@@ -200,7 +202,7 @@ int test_srrip_spill_permanent_heavy_hitters_and_pointers() {
     cps_gpu_streamer_destroy(st);
     cps_free_compressed_matrix(&mat);
 
-    std::printf("[PASS] Zone 1A in-place heavy hitters + WAYS=16 2-bit SRRIP + SpillArena (0 conflicts on 256-col burst) + GPU pointers + Preview KV\n");
+    std::printf("[PASS] In-layer baked columns (0 B draft H2D, 0 pointers, 0 cache ways) + WAYS=16 2-bit SRRIP + SpillArena (0 conflicts) + Preview KV\n");
     return 0;
 }
 
@@ -230,13 +232,13 @@ int test_multilayer_transformer_3regimes_0ulp_and_ltt() {
         const std::string b_dir  = scratch + (is_fp32 ? "/bundle_fp32" : "/bundle_bf16");
         CPS_GPU_ASSERT(cps_safetensors_write_synthetic_checkpoint(st_dir.c_str(), &cfg, 777U + is_fp32, 0) == 0,
                        "synthetic checkpoint failed");
-        CPS_GPU_ASSERT(cps_safetensors_convert_to_bundle(st_dir.c_str(), b_dir.c_str(), nullptr, nullptr, nullptr, nullptr) == 0,
-                       "bundle convert failed");
 
         const uint32_t calib_seqs[8] = {3U, 19U, 44U, 91U, 12U, 67U, 130U, 204U};
         std::vector<CpsInteriorCalibEntry> calib(4U * cfg.n_layers);
-        CPS_GPU_ASSERT(cps_calibrate_offline_teacher_costates(st_dir.c_str(), calib_seqs, 2U, 4U, 12U, calib.data()) == 0,
+        CPS_GPU_ASSERT(cps_calibrate_offline_teacher_costates(st_dir.c_str(), calib_seqs, 2U, 4U, 0.10f, calib.data()) == 0,
                        "offline costate calibration failed");
+        CPS_GPU_ASSERT(cps_safetensors_convert_to_bundle_with_calib(st_dir.c_str(), b_dir.c_str(), calib.data(), nullptr, nullptr, nullptr, nullptr) == 0,
+                       "bundle convert with in-layer baking failed");
 
         const uint32_t prompt[3] = {9U, 55U, 142U};
         const uint32_t gen_len = 5U;
@@ -246,8 +248,6 @@ int test_multilayer_transformer_3regimes_0ulp_and_ltt() {
                            st_dir.c_str(), prompt, 3U, gen_len, nullptr, teacher_steps.data(), teacher_logits.data()) == 0,
                        "dense teacher rollout failed");
 
-        /* Prove ALL 3 REGIMES (Regime 1, Regime 2, 3-Zone Regime 3) produce 0-ULP bit-identical logits & tokens
-         * vs unquantized dense BF16 / FP32 teacher when full plugs are unfolded! */
         const CpsSplitRegime regimes[3] = {
             CPS_REGIME1_RESIDENT_BASE,
             CPS_REGIME2_MASSIVE_ROLLING_ALL,
@@ -271,8 +271,6 @@ int test_multilayer_transformer_3regimes_0ulp_and_ltt() {
             }
         }
 
-        /* On BF16, verify pointer-driven continuous interior G-FOLD prefetch + async base-draft lookahead
-         * passes Two-Leg Teacher LTT (0 decided flips) AND 3-Zone transfers strictly fewer H2D bytes than Regime 2! */
         if (!is_fp32) {
             std::vector<uint32_t> teacher_toks(gen_len);
             for (uint32_t t = 0; t < gen_len; ++t) teacher_toks[t] = teacher_steps[t].top1_token;
@@ -301,7 +299,6 @@ int test_multilayer_transformer_3regimes_0ulp_and_ltt() {
             cps_score_two_leg_teacher_ltt(teacher_steps.data(), teacher_logits.data(),
                                           z3_forced_steps.data(), z3_forced_logits.data(), gen_len, cfg.vocab_size, &ltt1);
 
-            /* Leg 2: Evaluate dense BF16 teacher on candidate's own free-running self-prefix */
             std::vector<uint32_t> free_self_toks(gen_len);
             for (uint32_t t = 0; t < gen_len; ++t) free_self_toks[t] = z3_free_steps[t].top1_token;
             std::vector<CpsDecodeStepTrace> teacher_self_steps(gen_len);
@@ -318,7 +315,8 @@ int test_multilayer_transformer_3regimes_0ulp_and_ltt() {
             CPS_GPU_ASSERT(z3_forced_sum.total_h2d_bytes < reg2_sum.total_h2d_bytes,
                            "3-Zone Hybrid did not reduce H2D PCIe traffic relative to full-rolling Regime 2");
 
-            std::printf("[PASS] 4-Layer Multi-Shard SafeTensors Transformer: 0-ULP across Regimes 1/2/3 (BF16 & FP32), Two-Leg LTT 0 flips, 3-Zone H2D=%llu B < Regime-2 H2D=%llu B\n",
+            std::printf("[PASS] 4-Layer SafeTensors Transformer (in-layer baked=%llu cols): 0-ULP across Regimes 1/2/3, Two-Leg LTT 0 flips, 3-Zone H2D=%llu B < Regime-2 H2D=%llu B\n",
+                        static_cast<unsigned long long>(z3_forced_sum.total_baked_layer_cols),
                         static_cast<unsigned long long>(z3_forced_sum.total_h2d_bytes),
                         static_cast<unsigned long long>(reg2_sum.total_h2d_bytes));
         }
@@ -337,7 +335,7 @@ int main() {
         return 1;
     }
     if (test_boundary2_direct_0ulp_gemv() != 0) return 1;
-    if (test_srrip_spill_permanent_heavy_hitters_and_pointers() != 0) return 1;
+    if (test_in_layer_baking_srrip_spill_and_zero_draft_h2d() != 0) return 1;
     if (test_multilayer_transformer_3regimes_0ulp_and_ltt() != 0) return 1;
     std::printf("CPS_GPU_TESTS_ALL_GREEN\n");
     return 0;

@@ -4,11 +4,12 @@
 
 Lossy quantization discards exponent and mantissa bits permanently so weights fit inside GPU VRAM. **Project 6 (`compressed-plug-streamer`)** decouples **stored model capacity** (pinned system RAM) from **active GPU VRAM working-set residency** (`VRAM <= B`) while preserving exact `0-ULP` reconstruction up to the pretrained `BF16` (`1+8+7`) or `FP32` (`1+8+23`) teacher.
 
-### 1.1 Octave-Anchored Reversible IEEE Bitplane Decomposition (`CPSPIN01`)
+### 1.1 In-Layer Native Baking + Octave-Anchored Reversible IEEE Bitplane Decomposition (`CPSPIN01`)
 
 For each linear weight matrix $W \in \mathbb{R}^{N \times K}$ stored column-major by input channel $k \in [0, K)$ with `32 B` GDDR6-sector row padding $N_{\text{pad}} = (N + 63) \ \& \ \sim 63$:
 
-1. **Per-Column IEEE Exponent Anchor (`e_max[k]`):** Exact maximum normal biased exponent $e_{\max}[k] \in [7, 254]$ (1 byte per column; zero floating-point absmax multiplication drift).
+0. **Compile / Export-Time In-Layer Native Baking (`col_map[k] & 0x80000000`):** High-sensitivity / outlier-heavy columns (or entire layers, guided by offline terminal logit-margin adjoint costates) are left **baked directly inside the layer's contiguous base slab at native IEEE `BF16` (`2 B/w`) or `FP32` (`4 B/w`)** at model-build time. Baked weights carry **zero plugs, zero outlier patches, zero cache ways, zero pointer scoring, and zero runtime heavy-hitter tracking or descriptor bandwidth** — they execute natively inside the layer during both draft and verify.
+1. **Per-Folded-Column IEEE Exponent Anchor (`e_max[f]`):** For the remaining $K_{\text{fold}} = K - K_{\text{baked}}$ compressible columns, exact maximum normal biased exponent $e_{\max}[f] \in [7, 254]$ (1 byte per folded column; zero floating-point absmax multiplication drift).
 2. **Tier 0 — `base4` (`4 bits/weight`):** Sign bit + 3-bit exponent offset $\Delta e = e_{\max}[k] - e \in \{0,\dots,6\}$ (code `7` = exact zero / sub-window tail). Directly navigable as an IEEE float without any lookup table.
 3. **Tier 1 — `plug_hi4` (`+4 bits/weight`):** Top 4 `BF16` mantissa bits (`m[6:3]`) inside the hot 7-octave window, or $+14$ extended lower octaves (`21` total octaves) when code `7` is active.
 4. **Tier 2 — `plug_lo3` (`+3 bits/weight` packed on disk / `plug_lo4` aligned in flight) + Sparse `CpsOutlierPatch8`:** Bottom 3 `BF16` mantissa bits (`m[2:0]`) plus exact IEEE patches for out-of-window elements (`< 0.6%` on trained weights) and non-zero subnormals/specials. Reconstructs **`0-ULP` bitwise-identical IEEE `BF16`** across all `65,536` 16-bit patterns (`~11.13–11.95 bits/weight` with lossless PackBits `IBP-RLE`).
@@ -25,8 +26,8 @@ Because every column is encoded independently without cross-column Optimal Brain
 - **Regime 1 (`CPS_REGIME1_RESIDENT_BASE`):** Full `4-bit` navigable base remains in VRAM; progressive plugs stream on demand from NUMA-pinned host DDR4.
 - **Regime 2 (`CPS_REGIME2_MASSIVE_ROLLING_ALL`):** When even the `4-bit` base exceeds GPU VRAM (e.g., `14B–70B+` on `8 GB sm_75` / `12 GB sm_86` backed by `128 GB` ECC DDR4), both base slabs and plugs reside in system RAM and double-buffer through a bounded VRAM ring under a hard `VRAM <= B` ceiling.
 - **Regime 3 (`CPS_REGIME3_THREE_ZONE_HYBRID`):**
-  - **Zone 1A (Permanent In-Place VRAM Residency):** Early high-costate layers' base + all layers' attention (`qkv`, `o`) base + **top always-hot heavy-hitter columns baked permanently in place in VRAM** (`0` PCIe bytes/token, `0` cache ways consumed).
-  - **Zone 1B (Moving Topic Working-Set Pool):** `WAYS=16` **2-bit SRRIP** `CacheArena` (`rrpv=1` for `W=8` recency-hot channels, `rrpv=2` for cold channels, `rrpv=0` on hit) paired with a conflict-free linear `SpillArena` (`pin_conflicts == 0`).
+  - **Zone 1A (Resident Layer Bases with In-Layer Baked Weights):** Early high-costate layers' contiguous base slabs + all layers' attention (`qkv`, `o`) base slabs (containing both their natively baked `BF16`/`FP32` columns and `4-bit` folded columns) remain resident in VRAM (`0` PCIe bytes/token on base/draft passes).
+  - **Zone 1B (Moving Conditional Plug Pool):** `WAYS=16` **2-bit SRRIP** `CacheArena` (`rrpv=1` for `W=8` recency-hot channels, `rrpv=2` for cold channels, `rrpv=0` on hit) paired with a conflict-free linear `SpillArena` (`pin_conflicts == 0`), addressed by compact `4-byte` `uint32_t` plug-slot words (`0 B` H2D descriptor transfer when no dynamic plugs are active).
   - **Zone 2 (KV State & Chunked Vocabulary Head):** Canonical KV + isolated disposable preview KV (canonical tamper fails closed with **`exit 4`**) + double-buffered chunked `lm_head` + opt-in `--audit-kv-velocity`.
   - **Zone 3 (Async Rolling MLP Ring):** Double-buffered rolling MLP (`gate_up`, `down`) ring staged via `0-SM` Copy-Engine `cudaMemcpyAsync` (`cudaEventDisableTiming`, `0` mid-token CPU synchronization stalls).
 

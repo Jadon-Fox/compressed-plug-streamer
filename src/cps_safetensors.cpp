@@ -9,6 +9,7 @@
  */
 #include "cps_transformer.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -642,13 +643,14 @@ int cps_safetensors_write_synthetic_checkpoint(
     return 0;
 }
 
-int cps_safetensors_convert_to_bundle(
-    const char                 *safetensors_dir,
-    const char                 *out_bundle_dir,
-    CpsTransformerConfig       *out_cfg,
-    uint64_t                   *out_raw_linear_bytes,
-    uint64_t                   *out_compressed_linear_bytes,
-    CpsCausalBitLedgerRecord64 *out_m4
+int cps_safetensors_convert_to_bundle_with_calib(
+    const char                  *safetensors_dir,
+    const char                  *out_bundle_dir,
+    const CpsInteriorCalibEntry *calib_4L,
+    CpsTransformerConfig        *out_cfg,
+    uint64_t                    *out_raw_linear_bytes,
+    uint64_t                    *out_compressed_linear_bytes,
+    CpsCausalBitLedgerRecord64  *out_m4
 ) {
     if (!safetensors_dir || !out_bundle_dir ||
         cps_is_forbidden_temp_path(safetensors_dir) ||
@@ -726,16 +728,23 @@ int cps_safetensors_convert_to_bundle(
                 return lrc;
             }
 
+            const uint32_t uid = lr * 4U + static_cast<uint32_t>(r);
+            float bake_frac = 0.0625f; /* Default: leave top 1/16 (~6.25%) outlier cols baked directly in layer */
+            if (calib_4L) {
+                bake_frac = std::clamp(calib_4L[uid].baked_col_fraction, 0.0f, 1.0f);
+            }
+            const uint32_t bake_cols = static_cast<uint32_t>(std::floor(bake_frac * static_cast<float>(cols) + 0.5f));
+
             CpsCompressedMatrix mat;
             int crc = 0;
             if (cfg.source_dtype == CPS_SRC_FP32) {
-                crc = cps_compress_fp32_matrix(w_f32.data(), rows, cols, cfg.family, &mat, nullptr);
+                crc = cps_compress_fp32_matrix_with_baked(w_f32.data(), rows, cols, cfg.family, bake_cols, nullptr, &mat, nullptr);
             } else {
                 std::vector<uint16_t> w_bf16(w_f32.size());
                 for (size_t i = 0; i < w_f32.size(); ++i) {
                     w_bf16[i] = cps_f32_round_bf16_bits(w_f32[i]);
                 }
-                crc = cps_compress_bf16_matrix(w_bf16.data(), rows, cols, cfg.family, &mat, nullptr);
+                crc = cps_compress_bf16_matrix_with_baked(w_bf16.data(), rows, cols, cfg.family, bake_cols, nullptr, &mat, nullptr);
             }
             if (crc != 0) {
                 cps_m4_body_clock_close(&clk);
@@ -816,6 +825,20 @@ int cps_safetensors_convert_to_bundle(
         );
     }
     return 0;
+}
+
+int cps_safetensors_convert_to_bundle(
+    const char                 *safetensors_dir,
+    const char                 *out_bundle_dir,
+    CpsTransformerConfig       *out_cfg,
+    uint64_t                   *out_raw_linear_bytes,
+    uint64_t                   *out_compressed_linear_bytes,
+    CpsCausalBitLedgerRecord64 *out_m4
+) {
+    return cps_safetensors_convert_to_bundle_with_calib(
+        safetensors_dir, out_bundle_dir, nullptr, out_cfg,
+        out_raw_linear_bytes, out_compressed_linear_bytes, out_m4
+    );
 }
 
 } // extern "C"

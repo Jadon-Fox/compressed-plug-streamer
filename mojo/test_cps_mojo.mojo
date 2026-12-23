@@ -37,6 +37,7 @@ from cps.bitplane import (
 )
 from cps.safetensors import parse_safetensors_header_bytes
 from cps.topology_and_pointers import (
+    CPS_COL_BAKED_FLAG,
     ChannelPlanEntry,
     InteriorCalibEntry,
     RecencyBitsetW8,
@@ -147,29 +148,34 @@ def test_cpu_bitplane_safetensors_srrip_and_m4() raises:
         raise Error("Aggregate tier L1 decay not strictly monotone")
 
     validate_interior_calib(
-        InteriorCalibEntry(UInt16(0), UInt16(0), Float32(1.4), Float32(0.25), Float32(0.35), UInt32(8))
+        InteriorCalibEntry(UInt16(0), UInt16(0), Float32(1.4), Float32(0.25), Float32(0.35), Float32(0.0625))
     )
     var caught_bang_bang = False
     try:
         validate_interior_calib(
-            InteriorCalibEntry(UInt16(0), UInt16(0), Float32(1.0), Float32(1.0), Float32(0.0), UInt32(0))
+            InteriorCalibEntry(UInt16(0), UInt16(0), Float32(1.0), Float32(1.0), Float32(0.0), Float32(0.0))
         )
     except:
         caught_bang_bang = True
     if not caught_bang_bang:
         raise Error("Failed to reject 1.0 bang-bang interior share")
 
-    # Zone 1A permanent heavy hitters + WAYS=16 2-bit SRRIP + SpillArena under 28-channel single-set burst
+    # In-layer baked columns (bit 31 of col_map) + WAYS=16 2-bit SRRIP + SpillArena under 28-channel burst
     var arena = SrripArenaW16(1, 32)
-    var perm_mask = List[Bool](length=64, fill=False)
-    for k in range(4):
-        perm_mask[k] = True
+    var col_map = List[UInt32](length=64, fill=UInt32(0))
+    var f_idx = UInt32(0)
+    for k in range(64):
+        if k < 4:
+            col_map[k] = CPS_COL_BAKED_FLAG | UInt32(k)
+        else:
+            col_map[k] = f_idx
+            f_idx += UInt32(1)
     var burst = List[ChannelPlanEntry]()
     for k in range(28):
         burst.append(ChannelPlanEntry(Int32(k), Int32(CPS_TIER2_EXACT_BF16), UInt8(1 if k < 12 else 0)))
-    arena.stage_plan_for_linear(UInt16(1), Span(perm_mask), Span(burst))
-    if arena.pin_conflicts != 0 or arena.permanent_hits != 4 or arena.spill_allocs != 8:
-        raise Error("SrripArenaW16 + Zone 1A + SpillArena failed conflict-free accounting")
+    arena.stage_plan_for_linear(UInt16(1), Span(col_map), Span(burst))
+    if arena.pin_conflicts != 0 or arena.misses != 24 or arena.spill_allocs != 8:
+        raise Error("SrripArenaW16 + in-layer col_map + SpillArena failed conflict-free accounting")
 
     var rec_w8 = RecencyBitsetW8(64)
     rec_w8.step(Span(burst))

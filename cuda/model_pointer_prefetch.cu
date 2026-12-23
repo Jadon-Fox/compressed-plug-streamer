@@ -1,11 +1,9 @@
 /* model_pointer_prefetch.cu — GPU Activation-Pointer Generation, W=8 Recency, Preview KV & Shares.
  *
- * Implements model-internal pointer prefetching across RAM -> VRAM:
- *   1. GPU RMSNorm & SwiGLU folded preview kernels (G2 %clock64 <= 38 regs, 0 spills).
- *   2. Continuous interior costate calibration validator (rejects 0.0 / 1.0 bang-bang -> exit 3).
- *   3. Middle semantic-waist scalar shadow-price trim lambda_{t+1} (preserving ker(W) cancellation).
- *   4. W=8 8-plane cross-token recency bitset & miss-delta set-difference reconciler.
- *   5. Isolated disposable preview KV buffer with canonical KV FNV-1a64 integrity lock (exit 4 on leak).
+ * Implements model-internal pointer prefetching across RAM -> VRAM ONLY for non-baked folded columns:
+ *   - Columns already baked directly into the model layers (CPS_COL_IS_BAKED(col_map[k])) have
+ *     0 plug residual and are skipped in O(1) — zero pointers emitted, zero cache contention,
+ *     zero runtime bandwidth utilization.
  */
 #include "cps_pointers.h"
 #include <cuda_runtime.h>
@@ -19,7 +17,7 @@
 
 namespace {
 
-__global__ __launch_bounds__(CPS_PTR_BLOCK, 4)
+__global__ __launch_bounds__(CPS_PTR_BLOCK)
 void cps_pointer_rmsnorm_mag_kernel(
     const float * __restrict__ d_residual,
     const float * __restrict__ d_base_out,
@@ -71,7 +69,7 @@ void cps_pointer_rmsnorm_mag_kernel(
     }
 }
 
-__global__ __launch_bounds__(CPS_PTR_BLOCK, 4)
+__global__ __launch_bounds__(CPS_PTR_BLOCK)
 void cps_pointer_swiglu_mag_kernel(
     const float * __restrict__ d_gate_base,
     const float * __restrict__ d_up_base,
@@ -107,7 +105,7 @@ void cps_pointer_swiglu_mag_kernel(
     }
 }
 
-__global__ __launch_bounds__(CPS_PTR_BLOCK, 4)
+__global__ __launch_bounds__(CPS_PTR_BLOCK)
 void cps_preview_kv_lookahead_write_kernel(
     float   * __restrict__ d_preview_k,
     float   * __restrict__ d_preview_v,
@@ -144,6 +142,7 @@ uint8_t popcount_u8(uint8_t v) {
 void rank_and_emit_plan(
     const float                 *abs_act,
     uint32_t                     cols_k,
+    const uint32_t              *h_col_map,
     const float                 *h_col_plug_l2,
     const uint8_t               *h_e_max,
     const CpsInteriorCalibEntry *calib,
@@ -157,22 +156,37 @@ void rank_and_emit_plan(
         uint32_t col_k;
         uint8_t  is_hot;
     };
-    std::vector<ScoredCol> ranked(cols_k);
+    std::vector<ScoredCol> ranked;
+    ranked.reserve(cols_k);
+
     for (uint32_t k = 0; k < cols_k; ++k) {
+        if (h_col_map && CPS_COL_IS_BAKED(h_col_map[k])) {
+            /* Weight is already baked directly inside the layer — never emit runtime plug pointers! */
+            continue;
+        }
+        const uint32_t f = h_col_map ? h_col_map[k] : k;
         float col_err_norm = 1.0f;
         if (h_col_plug_l2) {
             col_err_norm = h_col_plug_l2[k] + 1e-7f;
         } else if (h_e_max) {
-            col_err_norm = std::ldexp(1.0f, static_cast<int>(h_e_max[k]) - 127);
+            col_err_norm = std::ldexp(1.0f, static_cast<int>(h_e_max[f]) - 127);
         }
         uint8_t pop = 0U;
         if (recency_w8 && recency_w8->history_bits && k < recency_w8->cols_k) {
             pop = popcount_u8(recency_w8->history_bits[k]);
         }
         const float recency_boost = 1.0f + 0.05f * static_cast<float>(pop);
-        ranked[k].score  = calib->costate_g * std::fabs(abs_act[k]) * col_err_norm * recency_boost;
-        ranked[k].col_k  = k;
-        ranked[k].is_hot = (pop >= 2U) ? 1U : 0U;
+        ScoredCol sc;
+        sc.score  = calib->costate_g * std::fabs(abs_act[k]) * col_err_norm * recency_boost;
+        sc.col_k  = k;
+        sc.is_hot = (pop >= 2U) ? 1U : 0U;
+        ranked.push_back(sc);
+    }
+
+    const uint32_t fold_cnt = static_cast<uint32_t>(ranked.size());
+    if (fold_cnt == 0U) {
+        *out_plan_count = 0U;
+        return;
     }
 
     std::sort(ranked.begin(), ranked.end(), [](const ScoredCol &a, const ScoredCol &b) {
@@ -180,13 +194,13 @@ void rank_and_emit_plan(
         return a.col_k < b.col_k;
     });
 
-    uint32_t n_exact = static_cast<uint32_t>(std::ceil(calib->share_exact * static_cast<float>(cols_k)));
+    uint32_t n_exact = static_cast<uint32_t>(std::ceil(calib->share_exact * static_cast<float>(fold_cnt)));
     if (n_exact < 1U) n_exact = 1U;
-    if (n_exact >= cols_k) n_exact = (cols_k > 1U) ? (cols_k - 1U) : 1U;
+    if (n_exact >= fold_cnt) n_exact = (fold_cnt > 1U) ? (fold_cnt - 1U) : 1U;
 
-    uint32_t n_prog = static_cast<uint32_t>(std::floor(calib->share_prog8 * static_cast<float>(cols_k)));
-    if (n_exact + n_prog >= cols_k) {
-        n_prog = (cols_k > n_exact + 1U) ? (cols_k - n_exact - 1U) : 0U;
+    uint32_t n_prog = static_cast<uint32_t>(std::floor(calib->share_prog8 * static_cast<float>(fold_cnt)));
+    if (n_exact + n_prog >= fold_cnt) {
+        n_prog = (fold_cnt > n_exact + 1U) ? (fold_cnt - n_exact - 1U) : 0U;
     }
 
     uint32_t emitted = 0U;
@@ -220,6 +234,9 @@ int cps_validate_interior_entry(const CpsInteriorCalibEntry *entry) {
     if (entry->share_prog8 < 0.0f || (entry->share_exact + entry->share_prog8) > CPS_INTERIOR_S_CAP_MAX) {
         return CPS_EXIT_BANG_BANG_REJECTED;
     }
+    if (entry->baked_col_fraction < 0.0f || entry->baked_col_fraction > 1.0f || std::isnan(entry->baked_col_fraction)) {
+        return CPS_EXIT_BANG_BANG_REJECTED;
+    }
     return 0;
 }
 
@@ -240,10 +257,8 @@ float cps_waist_update_shadow_lambda(
 ) {
     float lam = (current_lambda > 0.05f) ? current_lambda : 1.0f;
     if (draft_margin_delta < target_margin_delta || waist_rel_drift > 0.08f) {
-        /* Narrow margin or waist cancellation flare -> decrease shadow price to widen active plug cone */
         lam *= 0.80f;
     } else if (draft_margin_delta > 2.5f * target_margin_delta && waist_rel_drift < 0.03f) {
-        /* Comfortable margin -> increase shadow price to trim plug traffic smoothly */
         lam *= 1.08f;
     }
     if (lam < 0.25f) lam = 0.25f;
@@ -315,6 +330,7 @@ int cps_emit_model_pointers_gpu(
     const float                 *d_base_out_or_up,
     const float                 *d_norm_weight,
     uint32_t                     cols_k,
+    const uint32_t              *h_col_map,
     const float                 *h_col_plug_l2,
     const uint8_t               *h_e_max,
     const CpsInteriorCalibEntry *calib,
@@ -357,7 +373,7 @@ int cps_emit_model_pointers_gpu(
     cudaFree(d_clk);
 
     rank_and_emit_plan(
-        h_abs.data(), cols_k, h_col_plug_l2, h_e_max, calib, recency_w8, top_exact_tier, out_plan, out_plan_count
+        h_abs.data(), cols_k, h_col_map, h_col_plug_l2, h_e_max, calib, recency_w8, top_exact_tier, out_plan, out_plan_count
     );
 
     if (out_m4) {
@@ -383,6 +399,7 @@ int cps_emit_model_pointers_gpu(
 int cps_emit_pointers_from_activation_host(
     const float                 *h_x,
     uint32_t                     cols_k,
+    const uint32_t              *h_col_map,
     const float                 *h_col_plug_l2,
     const uint8_t               *h_e_max,
     const CpsInteriorCalibEntry *calib,
@@ -394,7 +411,7 @@ int cps_emit_pointers_from_activation_host(
     if (!h_x || !calib || !out_plan || !out_plan_count || cols_k == 0U) return -1;
     int vrc = cps_validate_interior_entry(calib);
     if (vrc != 0) return vrc;
-    rank_and_emit_plan(h_x, cols_k, h_col_plug_l2, h_e_max, calib, recency_w8, top_exact_tier, out_plan, out_plan_count);
+    rank_and_emit_plan(h_x, cols_k, h_col_map, h_col_plug_l2, h_e_max, calib, recency_w8, top_exact_tier, out_plan, out_plan_count);
     return 0;
 }
 

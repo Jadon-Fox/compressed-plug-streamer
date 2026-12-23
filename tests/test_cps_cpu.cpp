@@ -93,12 +93,36 @@ int test_neural_compression_monotonicity_and_file_io() {
         src_bf16[i] = cps_f32_round_bf16_bits(w);
     }
 
-    CpsCompressedMatrix mat_bf16{}, mat_fp32{};
+    CpsCompressedMatrix mat_bf16{}, mat_fp32{}, mat_mixed_baked{};
     CpsCausalBitLedgerRecord64 m4_bf16{}, m4_fp32{};
     CPS_ASSERT(cps_compress_bf16_matrix(src_bf16.data(), rows_n, cols_k, CPS_FAMILY_LLAMA, &mat_bf16, &m4_bf16) == 0,
                "neural BF16 compress failed");
     CPS_ASSERT(cps_compress_fp32_matrix(src_fp32.data(), rows_n, cols_k, CPS_FAMILY_LLAMA, &mat_fp32, &m4_fp32) == 0,
                "neural FP32 compress failed");
+    /* Also verify export-time in-layer baking (top 32 columns baked directly inside the layer, 0 plugs!) */
+    CPS_ASSERT(cps_compress_bf16_matrix_with_baked(src_bf16.data(), rows_n, cols_k, CPS_FAMILY_LLAMA, 32U, nullptr, &mat_mixed_baked, nullptr) == 0,
+               "in-layer baked BF16 compress failed");
+    CPS_ASSERT(mat_mixed_baked.header.baked_cols_count == 32U, "baked_cols_count header mismatch");
+    std::vector<float> mixed_l2(cols_k, -1.0f);
+    cps_compute_column_plug_l2_norms(&mat_mixed_baked, mixed_l2.data());
+    uint32_t zero_l2_baked = 0U;
+    for (uint32_t k = 0; k < cols_k; ++k) {
+        if (CPS_COL_IS_BAKED(mat_mixed_baked.col_map[k]) && mixed_l2[k] == 0.0f) ++zero_l2_baked;
+    }
+    CPS_ASSERT(zero_l2_baked == 32U, "In-layer baked columns must have 0.0 plug residual");
+
+    const std::string scratch_baked_file = ".test_scratch_baked_roundtrip.cpspin";
+    CPS_ASSERT(cps_save_cpspin01_file(scratch_baked_file.c_str(), &mat_mixed_baked) == 0, "save mixed baked failed");
+    CpsCompressedMatrix loaded_mixed{};
+    CPS_ASSERT(cps_load_cpspin01_file(scratch_baked_file.c_str(), &loaded_mixed) == 0, "load mixed baked failed");
+    std::vector<uint16_t> dec_mixed_bf16(numel, 0U);
+    CPS_ASSERT(cps_decompress_matrix_bf16(&loaded_mixed, CPS_TIER2_EXACT_BF16, dec_mixed_bf16.data()) == 0, "decompress mixed baked failed");
+    for (size_t i = 0; i < numel; ++i) {
+        CPS_ASSERT(dec_mixed_bf16[i] == src_bf16[i], "In-layer baked + folded BF16 0-ULP mismatch");
+    }
+    cps_free_compressed_matrix(&mat_mixed_baked);
+    cps_free_compressed_matrix(&loaded_mixed);
+    fs::remove_all(scratch_baked_file);
     CPS_ASSERT(cps_m4_validate_record(&m4_bf16) == CPS_M4_OK && cps_m4_validate_record(&m4_fp32) == CPS_M4_OK,
                "neural M4 validation failed");
 
