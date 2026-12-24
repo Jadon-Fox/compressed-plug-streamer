@@ -1,5 +1,7 @@
 # Project 6 — Compressed Plug Streamer: Canonical Architecture (`CPSPIN01` / `CPSMDL01`)
 
+> **Historical Lineage Tombstone (`Formerly GLINT`):** Project 6 (`https://github.com/users/Jadon-Fox/projects/6`) was originally incubated under `GLINT` (`Jadon-Fox/glint`, frozen intact at `fb8aeb9` as a historical receipt archive). Its clean-room reversible `0-ULP` model-compression, `3-Zone` RAM-to-VRAM plug-streaming, and activation-pointer prefetch architecture lives in `Jadon-Fox/compressed-plug-streamer` (see [`docs/00_NAMING_AND_GLINT_TOMBSTONE.md`](docs/00_NAMING_AND_GLINT_TOMBSTONE.md) and the revelatory mechanism series starting at [`docs/01_BASE_MECHANISMS_AND_DISJOINT_PRIMITIVES.md`](docs/01_BASE_MECHANISMS_AND_DISJOINT_PRIMITIVES.md)).
+
 ## 1. Governing Principle: Reversible Compressed Model Streaming (Not Lossy Quantization)
 
 Lossy quantization discards exponent and mantissa bits permanently so weights fit inside GPU VRAM. **Project 6 (`compressed-plug-streamer`)** decouples **stored model capacity** (pinned system RAM) from **active GPU VRAM working-set residency** (`VRAM <= B`) while preserving exact `0-ULP` reconstruction up to the pretrained `BF16` (`1+8+7`) or `FP32` (`1+8+23`) teacher.
